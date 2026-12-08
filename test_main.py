@@ -24,6 +24,10 @@ def test_auth_required(client):
         headers={"x-api-key": "wrong"},
     ).status_code == 401
     assert client.get("/api/v1/service-requests/1").status_code == 401
+    assert client.get(
+        "/api/v1/service-requests/status",
+        params={"ticket_id": "1", "mobile_number": "9876543210"},
+    ).status_code == 401
     assert client.get("/api/v1/service-requests/1/status").status_code == 401
     assert client.patch(
         "/api/v1/service-requests/1/status",
@@ -118,8 +122,67 @@ def test_missing_ticket_responses(client):
     assert missing_status.json() == {
         "success": False,
         "found": False,
+        "status_message": "No request found with this number.",
         "message": "No request found with this number.",
     }
+
+
+def test_query_status_verifies_ticket_and_mobile(client):
+    headers = {"x-api-key": "test-secret"}
+    created = client.post(
+        "/api/v1/service-requests",
+        json={
+            "request_type": "service_request",
+            "priority": "P2",
+            "issue_summary": "Motor noise",
+            "customer_name": "Meena",
+            "mobile_number": "9876543210",
+            "full_address": "Chennai",
+            "product_category": "wet_grinder",
+        },
+        headers=headers,
+    )
+    assert created.json()["ticket_id"] == "1"
+
+    ok = client.get(
+        "/api/v1/service-requests/status",
+        params={"ticket_id": " 1 ", "mobile_number": "+91 98765-43210"},
+        headers=headers,
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["success"] is True
+    assert body["found"] is True
+    assert body["ticket_id"] == "1"
+    assert body["status"] == "open"
+    assert body["status_message"] == main.STATUS_TEXT["open"]
+    assert "customer_name" not in body
+    assert "mobile_number" not in body
+    assert "full_address" not in body
+
+    wrong_mobile = client.get(
+        "/api/v1/service-requests/status",
+        params={"ticket_id": "1", "mobile_number": "9999999999"},
+        headers=headers,
+    )
+    assert wrong_mobile.status_code == 200
+    assert wrong_mobile.json()["found"] is False
+    assert wrong_mobile.json()["status_message"]
+
+    empty_mobile = client.get(
+        "/api/v1/service-requests/status",
+        params={"ticket_id": "1", "mobile_number": ""},
+        headers=headers,
+    )
+    assert empty_mobile.status_code == 200
+    assert empty_mobile.json()["found"] is False
+
+    missing_param = client.get(
+        "/api/v1/service-requests/status",
+        params={"ticket_id": "1"},
+        headers=headers,
+    )
+    assert missing_param.status_code == 422
 
 
 def test_validation_errors(client):

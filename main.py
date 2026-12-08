@@ -10,7 +10,7 @@ import os
 import sqlite3
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 
 API_KEY = os.getenv("API_KEY", "change-me")
@@ -62,6 +62,37 @@ def norm_ticket(t: str) -> str:
     return "".join(ch for ch in t.upper() if ch.isalnum())
 
 
+def norm_mobile(m: str) -> str:
+    """Normalize a phone number to its trailing 10 digits when at least 10 digits exist."""
+    digits = "".join(ch for ch in (m or "") if ch.isdigit())
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+def _fetch_status_row(tid: str):
+    """Fetch status fields and mobile number for a normalized ticket_id."""
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT status, created_at, priority, product_category, request_type, mobile_number "
+            "FROM service_requests WHERE ticket_id=?",
+            (tid,),
+        ).fetchone()
+
+
+def _format_status_response(tid: str, row) -> dict:
+    """Format a voice-safe status payload without customer PII."""
+    return {
+        "success": True,
+        "found": True,
+        "ticket_id": tid,
+        "status": row[0],
+        "status_message": STATUS_TEXT.get(row[0], "Your request is being processed."),
+        "created_at": row[1],
+        "priority": row[2],
+        "product_category": row[3],
+        "request_type": row[4],
+    }
+
+
 STATUS_TEXT = {
     "open": "Your request is registered and is waiting to be assigned to the Ultra Care team.",
     "in_progress": "Your request is being handled by the Ultra Care team.",
@@ -109,28 +140,27 @@ def create(req: ServiceRequest):
     return {"success": True, "ticket_id": ticket_id, "message": "Request stored"}
 
 
+@app.get("/api/v1/service-requests/status", dependencies=[Depends(require_api_key)])
+def status_by_query(ticket_id: str = Query(...), mobile_number: str = Query(...)):
+    """Voice-safe lookup verifying both ticket_id and registered mobile_number."""
+    tid = norm_ticket(ticket_id)
+    mid = norm_mobile(mobile_number)
+    row = _fetch_status_row(tid) if tid and mid else None
+    if not row or norm_mobile(row[5]) != mid:
+        msg = "No matching service request was found for that ticket ID and mobile number."
+        return {"success": False, "found": False, "status_message": msg, "message": msg}
+    return _format_status_response(tid, row)
+
+
 @app.get("/api/v1/service-requests/{ticket_id}/status", dependencies=[Depends(require_api_key)])
 def status(ticket_id: str):
     """Voice-safe lookup: returns no name, mobile or address."""
     tid = norm_ticket(ticket_id)
-    with closing(db()) as conn:
-        row = conn.execute(
-            "SELECT status, created_at, priority, product_category, request_type FROM service_requests WHERE ticket_id=?",
-            (tid,),
-        ).fetchone()
+    row = _fetch_status_row(tid)
     if not row:
-        return {"success": False, "found": False, "message": "No request found with this number."}
-    return {
-        "success": True,
-        "found": True,
-        "ticket_id": tid,
-        "status": row[0],
-        "status_message": STATUS_TEXT.get(row[0], "Your request is being processed."),
-        "created_at": row[1],
-        "priority": row[2],
-        "product_category": row[3],
-        "request_type": row[4],
-    }
+        msg = "No request found with this number."
+        return {"success": False, "found": False, "status_message": msg, "message": msg}
+    return _format_status_response(tid, row)
 
 
 @app.patch("/api/v1/service-requests/{ticket_id}/status", dependencies=[Depends(require_api_key)])
