@@ -7,6 +7,7 @@ import main
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "DB", str(tmp_path / "test_ultracare.db"))
+    monkeypatch.setattr(main, "DATABASE_URL", "")
     monkeypatch.setattr(main, "API_KEY", "test-secret")
     return TestClient(main.app)
 
@@ -23,6 +24,7 @@ def test_auth_required(client):
         json=payload,
         headers={"x-api-key": "wrong"},
     ).status_code == 401
+    assert client.get("/api/v1/service-requests").status_code == 401
     assert client.get("/api/v1/service-requests/1").status_code == 401
     assert client.get(
         "/api/v1/service-requests/status",
@@ -203,3 +205,59 @@ def test_validation_errors(client):
         ).status_code
         == 422
     )
+
+
+def test_list_service_requests_full_and_filtered(client):
+    headers = {"x-api-key": "test-secret"}
+    empty = client.get("/api/v1/service-requests", headers=headers)
+    assert empty.status_code == 200
+    assert empty.json() == {"success": True, "count": 0, "service_requests": []}
+
+    for idx in range(11):
+        resp = client.post(
+            "/api/v1/service-requests",
+            json={
+                "request_type": "service_request",
+                "priority": "P2",
+                "issue_summary": f"Issue {idx + 1}",
+                "customer_name": f"Customer {idx + 1}",
+                "mobile_number": "9876543210",
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 200
+
+    client.patch(
+        "/api/v1/service-requests/2/status",
+        json={"status": "scheduled"},
+        headers=headers,
+    )
+
+    all_resp = client.get("/api/v1/service-requests", headers=headers)
+    assert all_resp.status_code == 200
+    body = all_resp.json()
+    assert body["success"] is True
+    assert body["count"] == 11
+    assert [item["ticket_id"] for item in body["service_requests"]] == [str(i) for i in range(1, 12)]
+    assert body["service_requests"][1]["status"] == "scheduled"
+    assert body["service_requests"][1]["customer_name"] == "Customer 2"
+
+    filtered = client.get(
+        "/api/v1/service-requests",
+        params={"status": "scheduled"},
+        headers=headers,
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["count"] == 1
+    assert filtered.json()["service_requests"][0]["ticket_id"] == "2"
+
+
+def test_postgres_dialect_helpers(monkeypatch):
+    monkeypatch.setattr(main, "DATABASE_URL", "")
+    assert main._using_postgres() is False
+    assert main._ph() == "?"
+
+    monkeypatch.setattr(main, "DATABASE_URL", "postgresql://user:pass@host/db")
+    assert main._using_postgres() is True
+    assert main._ph() == "%s"
+    assert "~" in main._numeric_filter()

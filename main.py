@@ -1,7 +1,8 @@
 """Reference API for the Elgi Ultra Care voice bot.
 Run (bash):       API_KEY=change-me uvicorn main:app --host 0.0.0.0 --port 8000
 Run (PowerShell): $env:API_KEY="change-me"; uvicorn main:app --host 0.0.0.0 --port 8000
-Swap save_request() for your CRM / Freshdesk / Zoho call when Elgi gives an endpoint."""
+Set DATABASE_URL (PostgreSQL) in production so tickets persist across restarts;
+falls back to local SQLite (DB_PATH) when DATABASE_URL is unset."""
 from contextlib import closing
 from datetime import datetime, timezone
 import hmac
@@ -15,17 +16,39 @@ from pydantic import BaseModel
 
 API_KEY = os.getenv("API_KEY", "change-me")
 DB = os.getenv("DB_PATH", "ultracare.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 app = FastAPI(title="Ultra Care Service Requests")
 
+CREATE_TABLE_SQL = """CREATE TABLE IF NOT EXISTS service_requests(
+    ticket_id TEXT PRIMARY KEY, created_at TEXT, request_type TEXT, priority TEXT,
+    customer_name TEXT, mobile_number TEXT, product_category TEXT, status TEXT, payload TEXT)"""
 
-def db() -> sqlite3.Connection:
-    """Open a SQLite connection and ensure the service_requests table exists."""
+
+def _using_postgres() -> bool:
+    return bool(DATABASE_URL)
+
+
+def _ph() -> str:
+    return "%s" if _using_postgres() else "?"
+
+
+def _numeric_filter() -> str:
+    if _using_postgres():
+        return "ticket_id ~ '^[0-9]+$'"
+    return "ticket_id <> '' AND ticket_id NOT GLOB '*[^0-9]*'"
+
+
+def db():
+    """Open a Postgres (if DATABASE_URL is set) or SQLite connection and ensure table exists."""
+    if _using_postgres():
+        import psycopg
+
+        conn = psycopg.connect(DATABASE_URL)
+        conn.execute(CREATE_TABLE_SQL)
+        conn.commit()
+        return conn
     conn = sqlite3.connect(DB)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS service_requests(
-        ticket_id TEXT PRIMARY KEY, created_at TEXT, request_type TEXT, priority TEXT,
-        customer_name TEXT, mobile_number TEXT, product_category TEXT, status TEXT, payload TEXT)"""
-    )
+    conn.execute(CREATE_TABLE_SQL)
     return conn
 
 
@@ -70,12 +93,18 @@ def norm_mobile(m: str) -> str:
 
 def _fetch_status_row(tid: str):
     """Fetch status fields and mobile number for a normalized ticket_id."""
+    p = _ph()
     with closing(db()) as conn:
         return conn.execute(
-            "SELECT status, created_at, priority, product_category, request_type, mobile_number "
-            "FROM service_requests WHERE ticket_id=?",
+            f"SELECT status, created_at, priority, product_category, request_type, mobile_number "
+            f"FROM service_requests WHERE ticket_id={p}",
             (tid,),
         ).fetchone()
+
+
+def _format_full_request(ticket_id: str, status_val: str, created_at: str, payload_json: str) -> dict:
+    """Merge DB columns with stored JSON payload for full ticket responses."""
+    return {"ticket_id": ticket_id, "status": status_val, "created_at": created_at, **json.loads(payload_json)}
 
 
 def _format_status_response(tid: str, row) -> dict:
@@ -108,16 +137,21 @@ class StatusUpdate(BaseModel):
 
 def save_request(req: ServiceRequest) -> str:
     """Persist a service request and return its next ascending numeric ticket_id."""
+    pg = _using_postgres()
+    p = _ph()
     with closing(db()) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        if pg:
+            conn.execute("LOCK TABLE service_requests IN EXCLUSIVE MODE")
+        else:
+            conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            """SELECT COALESCE(MAX(CAST(ticket_id AS INTEGER)), 0)
-               FROM service_requests
-               WHERE ticket_id <> '' AND ticket_id NOT GLOB '*[^0-9]*'"""
+            f"SELECT COALESCE(MAX(CAST(ticket_id AS INTEGER)), 0) "
+            f"FROM service_requests WHERE {_numeric_filter()}"
         ).fetchone()
         ticket_id = str(row[0] + 1)
+        placeholders = ",".join([p] * 9)
         conn.execute(
-            "INSERT INTO service_requests VALUES (?,?,?,?,?,?,?,?,?)",
+            f"INSERT INTO service_requests VALUES ({placeholders})",
             (
                 ticket_id,
                 datetime.now(timezone.utc).isoformat(),
@@ -138,6 +172,31 @@ def save_request(req: ServiceRequest) -> str:
 def create(req: ServiceRequest):
     ticket_id = save_request(req)
     return {"success": True, "ticket_id": ticket_id, "message": "Request stored"}
+
+
+@app.get("/api/v1/service-requests", dependencies=[Depends(require_api_key)])
+def list_requests(
+    status: Optional[Literal["open", "in_progress", "scheduled", "resolved", "closed"]] = Query(default=None),
+):
+    """Return the full list of stored service requests in ascending ticket ID order."""
+    p = _ph()
+    order_clause = (
+        f"ORDER BY CASE WHEN {_numeric_filter()} THEN CAST(ticket_id AS INTEGER) ELSE 0 END ASC, "
+        f"created_at ASC"
+    )
+    with closing(db()) as conn:
+        if status is not None:
+            rows = conn.execute(
+                f"SELECT ticket_id, status, created_at, payload FROM service_requests "
+                f"WHERE status={p} {order_clause}",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT ticket_id, status, created_at, payload FROM service_requests {order_clause}"
+            ).fetchall()
+    items = [_format_full_request(r[0], r[1], r[2], r[3]) for r in rows]
+    return {"success": True, "count": len(items), "service_requests": items}
 
 
 @app.get("/api/v1/service-requests/status", dependencies=[Depends(require_api_key)])
@@ -167,8 +226,9 @@ def status(ticket_id: str):
 def update_status(ticket_id: str, body: StatusUpdate):
     """For the Ultra Care team / CRM to move a ticket forward."""
     tid = norm_ticket(ticket_id)
+    p = _ph()
     with closing(db()) as conn:
-        cur = conn.execute("UPDATE service_requests SET status=? WHERE ticket_id=?", (body.status, tid))
+        cur = conn.execute(f"UPDATE service_requests SET status={p} WHERE ticket_id={p}", (body.status, tid))
         conn.commit()
     if cur.rowcount == 0:
         raise HTTPException(404, "Not found")
@@ -178,11 +238,12 @@ def update_status(ticket_id: str, body: StatusUpdate):
 @app.get("/api/v1/service-requests/{ticket_id}", dependencies=[Depends(require_api_key)])
 def get(ticket_id: str):
     tid = norm_ticket(ticket_id)
+    p = _ph()
     with closing(db()) as conn:
         row = conn.execute(
-            "SELECT payload, status, created_at FROM service_requests WHERE ticket_id=?",
+            f"SELECT payload, status, created_at FROM service_requests WHERE ticket_id={p}",
             (tid,),
         ).fetchone()
     if not row:
         raise HTTPException(404, "Not found")
-    return {"ticket_id": tid, "status": row[1], "created_at": row[2], **json.loads(row[0])}
+    return _format_full_request(tid, row[1], row[2], row[0])
